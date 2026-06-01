@@ -1,0 +1,422 @@
+"""
+POLYMARKET BOT - MASTER PRODUCTION VERSION
+Maintained for Marco | Hybrid Architecture
+Preserves Claude's Unit/Bracket Logic | Fixes Tail Probability & Resolution Tracking Bugs
+"""
+
+import sys, os, json, logging, requests, re, math, time
+from datetime import datetime
+
+# ============================================================
+# CONFIG - Optimized Risk Controls
+# ============================================================
+
+BASE_DIR            = os.path.dirname(os.path.abspath(__file__))
+LOG_DIR             = os.path.join(BASE_DIR, "logs")
+LEDGER_PATH         = os.path.join(LOG_DIR, "executed_bets.json")
+REPORT_PATH         = os.path.join(LOG_DIR, "cycle_report.txt")
+
+BASE_BANKROLL       = 40000.00
+MIN_EDGE_THRESHOLD  = 0.04      # Structural floor threshold
+MAX_EXPOSURE        = 0.25
+VOLATILITY_SIGMA    = 2.5       # Baseline standard deviation in Celsius
+KELLY_MULTIPLIER    = 0.10
+MAX_STAKE           = 500.00
+MIN_STAKE           = 1.00
+CYCLE_INTERVAL      = 900       # 15 minutes
+
+GAMMA_API           = "https://gamma-api.polymarket.com"
+OPENMETEO_URL       = "https://api.open-meteo.com/v1/forecast"
+
+if not os.path.exists(LOG_DIR):
+    os.makedirs(LOG_DIR)
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(message)s",
+    handlers=[
+        logging.FileHandler(os.path.join(LOG_DIR, "polybot_fixed.log"), encoding="utf-8"),
+        logging.StreamHandler(sys.stdout)
+    ]
+)
+log = logging.getLogger(__name__)
+
+# ============================================================
+# CITY COORDINATES (Airport Stations for Precision)
+# ============================================================
+
+CITIES = {
+    "denver":        {"lat": 39.7392,  "lon": -104.9903, "unit": "F"},
+    "nyc":           {"lat": 40.7769,  "lon": -73.8740,  "unit": "F"},
+    "new york":      {"lat": 40.7769,  "lon": -73.8740,  "unit": "F"},
+    "chicago":       {"lat": 41.9742,  "lon": -87.9073,  "unit": "F"},
+    "miami":         {"lat": 25.7959,  "lon": -80.2870,  "unit": "F"},
+    "houston":       {"lat": 29.9902,  "lon": -95.3368,  "unit": "F"},
+    "san francisco": {"lat": 37.6213,  "lon": -122.3790, "unit": "F"},
+    "seattle":       {"lat": 47.4502,  "lon": -122.3088, "unit": "F"},
+    "dallas":        {"lat": 32.8998,  "lon": -97.0403,  "unit": "F"},
+    "atlanta":       {"lat": 33.6407,  "lon": -84.4277,  "unit": "F"},
+    "phoenix":       {"lat": 33.4373,  "lon": -112.0078, "unit": "F"},
+    "boston":        {"lat": 42.3656,  "lon": -71.0096,  "unit": "F"},
+    "austin":        {"lat": 30.1975,  "lon": -97.6664,  "unit": "F"},
+    "toronto":       {"lat": 43.6777,  "lon": -79.6248,  "unit": "F"},
+    "london":        {"lat": 51.4775,  "lon": -0.4614,   "unit": "C"},
+    "paris":         {"lat": 49.0097,  "lon":  2.5479,   "unit": "C"},
+    "berlin":        {"lat": 52.3667,  "lon": 13.5033,   "unit": "C"},
+    "madrid":         {"lat": 40.4983,  "lon": -3.5676,   "unit": "C"},
+    "rome":          {"lat": 41.8003,  "lon": 12.2389,   "unit": "C"},
+    "amsterdam":     {"lat": 52.3105,  "lon":  4.7683,   "unit": "C"},
+    "munich":        {"lat": 48.3538,  "lon": 11.7861,   "unit": "C"},
+    "warsaw":        {"lat": 52.1657,  "lon": 20.9671,   "unit": "C"},
+    "moscow":        {"lat": 55.9726,  "lon": 37.4146,   "unit": "C"},
+    "beijing":       {"lat": 40.0799,  "lon": 116.5853,  "unit": "C"},
+    "shanghai":      {"lat": 31.1443,  "lon": 121.8083,  "unit": "C"},
+    "tokyo":         {"lat": 35.5494,  "lon": 139.7798,  "unit": "C"},
+    "seoul":         {"lat": 37.4602,  "lon": 126.4407,  "unit": "C"},
+    "dubai":         {"lat": 25.2532,  "lon":  55.3657,  "unit": "C"},
+    "sydney":        {"lat": -33.9461, "lon": 151.1772,  "unit": "C"},
+}
+
+# ============================================================
+# MATH & UNIT CONVERSION HELPERS
+# ============================================================
+
+def c_to_f(c): return round(c * 9/5 + 32, 2)
+def f_to_c(f): return round((f - 32) * 5/9, 2)
+
+def to_city_unit(temp_c, city_unit):
+    return c_to_f(temp_c) if city_unit == "F" else temp_c
+
+def parse_bracket(bracket_str, city_unit):
+    s = str(bracket_str).strip()
+    lower_str = s.lower()
+    
+    bracket_unit = city_unit
+    if re.search(r'°f|\bf\b|fahrenheit', s, re.IGNORECASE):
+        bracket_unit = "F"
+    elif re.search(r'°c|\bc\b|celsius', s, re.IGNORECASE):
+        bracket_unit = "C"
+
+    s_norm = s.replace('–', '-').replace('—', '-')
+    
+    # Bounded range check (e.g., "66-67°F")
+    range_match = re.search(r'(-?\d+(?:\.\d+)?)\s*-\s*(-?\d+(?:\.\d+)?)', s_norm)
+    
+    if range_match:
+        low = float(range_match.group(1))
+        high = float(range_match.group(2))
+    else:
+        nums = re.findall(r'-?\d+(?:\.\d+)?', s_norm)
+        if not nums: return None, None
+        val = float(nums[0])
+        
+        if any(w in lower_str for w in ["or higher", "or above", "or more", "and above", "above"]):
+            low, high = val, 999.0
+        elif any(w in lower_str for w in ["or below", "or under", "or less", "or lower", "and below", "below"]):
+            low, high = -999.0, val
+        else:
+            low, high = val - 0.5, val + 0.5
+
+    if bracket_unit != city_unit:
+        if city_unit == "C":
+            low = f_to_c(low) if low > -990 else low
+            high = f_to_c(high) if high < 990 else high
+        else:
+            low = c_to_f(low) if low > -990 else low
+            high = c_to_f(high) if high < 990 else high
+
+    return min(low, high), max(low, high)
+
+def gaussian_prob(mean, sigma, low, high):
+    cdf_high = 0.5 * (1 + math.erf((high - mean) / (sigma * math.sqrt(2))))
+    cdf_low  = 0.5 * (1 + math.erf((low  - mean) / (sigma * math.sqrt(2))))
+    return max(0.0, min(1.0, cdf_high - cdf_low))
+
+# ============================================================
+# WEATHER ENGINE (Max vs Min Split Logic)
+# ============================================================
+
+weather_cache = {}
+
+def get_forecast(city_name, market_type):
+    city_info = CITIES.get(city_name.lower())
+    if not city_info: return None, None
+
+    cache_key = city_name.lower()
+    if cache_key not in weather_cache:
+        params = {
+            "latitude":      city_info["lat"],
+            "longitude":     city_info["lon"],
+            "daily":         "temperature_2m_max,temperature_2m_min",
+            "timezone":      "auto",
+            "forecast_days": 3,
+        }
+        try:
+            r = requests.get(OPENMETEO_URL, params=params, timeout=10)
+            r.raise_for_status()
+            d = r.json()
+            weather_cache[cache_key] = {
+                "max_c": d["daily"]["temperature_2m_max"],
+                "min_c": d["daily"]["temperature_2m_min"],
+                "unit":  city_info["unit"]
+            }
+        except Exception as e:
+            log.error(f"Weather fetch failed [{city_name}]: {e}")
+            return None, None
+
+    cached = weather_cache[cache_key]
+    unit = cached["unit"]
+
+    if market_type == "highest":
+        temp_c = cached["max_c"][0]
+    elif market_type == "lowest":
+        temp_c = cached["min_c"][0]
+    else:
+        temp_c = cached["max_c"][0]
+
+    return to_city_unit(temp_c, unit), unit
+
+# ============================================================
+# MARKET SCANNER & PARSER
+# ============================================================
+
+def fetch_weather_events():
+    url = f"{GAMMA_API}/events"
+    params = {"active": "true", "closed": "false", "limit": 200, "tag_slug": "weather"}
+    try:
+        r = requests.get(url, params=params, timeout=15, headers={"User-Agent": "Mozilla/5.0"})
+        r.raise_for_status()
+        return r.json()
+    except Exception as e:
+        log.error(f"Failed to fetch events: {e}")
+        return []
+
+def parse_event(event):
+    title = event.get("title", "")
+    lower = title.lower()
+
+    if "highest temperature" in lower:
+        market_type = "highest"
+    elif "lowest temperature" in lower:
+        market_type = "lowest"
+    else:
+        return None, None
+
+    match = re.search(r'(?:highest|lowest) temperature in (.+?) (?:on|for) ', lower)
+    if match:
+        city = match.group(1).strip()
+        if city in CITIES: return city, market_type
+
+    for city_key in CITIES:
+        if city_key in lower:
+            return city_key, market_type
+
+    return None, None
+
+def find_best_bet(event, markets_list, city_name, market_type, forecast_temp, city_unit, active_ids):
+    best_edge   = MIN_EDGE_THRESHOLD
+    best_market = None
+    best_prob   = None
+
+    log.info(f"  Evaluating {len(markets_list)} brackets for {city_name} [{market_type}]")
+
+    current_sigma = VOLATILITY_SIGMA * 1.8 if city_unit == "F" else VOLATILITY_SIGMA
+
+    for m in markets_list:
+        market_id = str(m.get("id",""))
+        if market_id in active_ids: continue
+
+        bracket_title = m.get("groupItemTitle", m.get("title",""))
+        if not bracket_title: continue
+
+        try:
+            market_price = float(m.get("bestAsk", m.get("outcomePrices","0.05")))
+            if isinstance(market_price, str):
+                prices = json.loads(market_price)
+                market_price = float(prices[0]) if prices else 0.05
+        except:
+            market_price = 0.05
+
+        if market_price >= 0.95 or market_price <= 0.01: continue
+
+        low, high = parse_bracket(bracket_title, city_unit)
+        if low is None: continue
+
+        our_prob = gaussian_prob(forecast_temp, current_sigma, low, high)
+        edge     = our_prob - market_price
+
+        log.info(f"    {bracket_title[:25]:25} mkt={market_price:.0%} | model={our_prob:.0%} | edge={edge:+.0%}")
+
+        if edge > best_edge:
+            best_edge   = edge
+            best_market = m
+            best_prob   = our_prob
+
+    return best_market, best_edge, best_prob
+
+# ============================================================
+# LEDGER AND PERSISTENCE MANAGEMENT
+# ============================================================
+
+def load_ledger():
+    if not os.path.exists(LEDGER_PATH):
+        with open(LEDGER_PATH, "w") as f: json.dump([], f)
+    with open(LEDGER_PATH, "r") as f:
+        try: return json.load(f)
+        except: return []
+
+def save_ledger(ledger):
+    with open(LEDGER_PATH, "w") as f: json.dump(ledger, f, indent=4)
+
+def get_active_market_ids(ledger):
+    return {str(e.get("market_id","")) for e in ledger if e.get("status") == "OPEN"}
+
+def get_current_exposure(ledger):
+    return sum(float(e.get("simulated_stake_allocated", 0)) for e in ledger if e.get("status") == "OPEN")
+
+def update_results(ledger):
+    updated = 0
+    for bet in ledger:
+        if bet.get("status") != "OPEN": continue
+        market_id = str(bet.get("market_id",""))
+        if not market_id: continue
+
+        try:
+            url = f"{GAMMA_API}/markets/{market_id}"
+            r = requests.get(url, timeout=10, headers={"User-Agent": "Mozilla/5.0"})
+            if r.status_code != 200: continue
+
+            data = r.json()
+            if data.get("resolved"):
+                winner = str(data.get("winning_outcome", "")).strip().upper()
+                
+                # Fixed Core Disconnect: Polymarket settles individual tokens as YES or NO
+                if winner == "YES":
+                    bet["status"] = "WON"
+                elif winner == "NO":
+                    bet["status"] = "LOSS"
+                else:
+                    # Fallback string matching safely preserved
+                    target = str(bet.get("target_bracket","")).strip().lower()
+                    if target in winner.lower():
+                        bet["status"] = "WON"
+                    else:
+                        bet["status"] = "LOSS"
+                
+                bet["actual_resolution_value"] = winner
+                bet["resolved_at"] = datetime.now().isoformat()
+                updated += 1
+                log.info(f"🎯 SYSTEM RESOLUTION: {bet.get('market_question','')[:40]} -> {bet['status']}")
+        except Exception as e:
+            log.error(f"Failed checking resolution for {market_id}: {e}")
+    return updated
+
+# ============================================================
+# MAIN SYSTEM LOOP
+# ============================================================
+
+def run_cycle():
+    log.info("="*65)
+    log.info(f"CYCLE START | {datetime.now().strftime('%Y-%m-%d %H:%M')}")
+
+    ledger   = load_ledger()
+    exposure = get_current_exposure(ledger)
+    active   = get_active_market_ids(ledger)
+
+    log.info(f"Active Portfolio Bets: {len(active)} | Total Exposure: ${exposure:.2f} / ${BASE_BANKROLL * MAX_EXPOSURE:.0f} Max Cap")
+
+    update_results(ledger)
+    save_ledger(ledger)
+
+    if exposure >= BASE_BANKROLL * MAX_EXPOSURE:
+        log.info("Simulated portfolio exposure limit reached. Standing down.")
+        log.info("="*65)
+        return
+
+    log.info("Scanning Polymarket for weather listings...")
+    events = fetch_weather_events()
+    
+    if not events:
+        log.warning("No active events returned from endpoint. Execution loop resting.")
+        log.info("="*65)
+        return
+
+    weather_cache.clear()
+    potential = []
+
+    for event in events:
+        city_name, market_type = parse_event(event)
+        if not city_name or not market_type: continue
+
+        forecast_temp, city_unit = get_forecast(city_name, market_type)
+        if forecast_temp is None: continue
+
+        log.info(f"Found: {event.get('title','')[:45]} | Forecast: {forecast_temp}{city_unit}")
+
+        markets = event.get("markets", [])
+        best_m, best_edge, best_prob = find_best_bet(event, markets, city_name, market_type, forecast_temp, city_unit, active)
+
+        if best_m and best_edge >= MIN_EDGE_THRESHOLD:
+            try:
+                market_price = float(best_m.get("bestAsk", 0.1))
+            except:
+                market_price = 0.1
+
+            raw_stake = BASE_BANKROLL * ((best_edge / max(1 - market_price, 0.01)) * KELLY_MULTIPLIER)
+            stake = round(max(MIN_STAKE, min(raw_stake, MAX_STAKE)), 2)
+
+            potential.append({
+                "market_id": str(best_m.get("id","")),
+                "title": event.get("title",""),
+                "city": city_name,
+                "market_type": market_type,
+                "bracket": best_m.get("groupItemTitle", best_m.get("title","")),
+                "forecast": f"{forecast_temp:.1f}{city_unit}",
+                "market_price": market_price,
+                "edge": best_edge,
+                "prob": best_prob,
+                "stake": stake,
+            })
+
+    potential.sort(key=lambda x: x["edge"], reverse=True)
+
+    new_bets = 0
+    for trade in potential:
+        if exposure >= BASE_BANKROLL * MAX_EXPOSURE: break
+
+        ledger.append({
+            "market_id":                   trade["market_id"],
+            "status":                      "OPEN",
+            "market_question":             trade["title"],
+            "target_bracket":              trade["bracket"], 
+            "model_forecast":              trade["forecast"],
+            "city":                        trade["city"],
+            "market_type":                 trade["market_type"],
+            "polymarket_token_cost":       trade["market_price"],
+            "calculated_edge_percentage":  round(trade["edge"] * 100, 2),
+            "model_probability":           round(trade["prob"] * 100, 2),
+            "simulated_stake_allocated":   trade["stake"],
+            "timestamp":                   str(datetime.now()),
+            "motive":                      f"Edge: {trade['edge']:.2f} | Prob: {trade['prob']:.0%} | Kelly Stake",
+            "actual_resolution_value":     None
+        })
+
+        exposure += trade["stake"]
+        active.add(trade["market_id"])
+        new_bets += 1
+        log.info(f"🚀 EXECUTED TRADE: {trade['city']} [{trade['bracket']}] | Edge: {trade['edge']:+.0%} | Stake: ${trade['stake']}")
+
+    save_ledger(ledger)
+    log.info("="*65)
+    log.info(f"CYCLE COMPLETE | Logged {new_bets} New System Positions | Current Portfolio Value: ${exposure:.2f}")
+    log.info("="*65)
+
+if __name__ == "__main__":
+    log.info("Initializing Polybot Engine Loop...")
+    while True:
+        try:
+            run_cycle()
+        except Exception as e:
+            log.error(f"System Master Loop Interrupted: {e}")
+        log.info(f"Sleeping for {CYCLE_INTERVAL // 60} minutes...")
+        time.sleep(CYCLE_INTERVAL)
